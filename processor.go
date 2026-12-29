@@ -11,6 +11,7 @@ import (
 	"math/rand/v2"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -23,6 +24,8 @@ import (
 	"github.com/hibiken/asynq/internal/timeutil"
 	"golang.org/x/time/rate"
 )
+
+var errCanceledByInspector = fmt.Errorf("asynq: Inspector.CancelProcessing: %w", context.Canceled)
 
 type processor struct {
 	logger *log.Logger
@@ -37,6 +40,7 @@ type processor struct {
 	taskCheckInterval time.Duration
 	retryDelayFunc    RetryDelayFunc
 	isFailureFunc     func(error) bool
+	waitOnCancel      []string
 
 	errHandler      ErrorHandler
 	shutdownTimeout time.Duration
@@ -76,6 +80,7 @@ type processorParams struct {
 	retryDelayFunc    RetryDelayFunc
 	taskCheckInterval time.Duration
 	isFailureFunc     func(error) bool
+	waitOnCancel      []string
 	syncCh            chan<- *syncRequest
 	cancelations      *base.Cancelations
 	concurrency       int
@@ -97,6 +102,7 @@ func newProcessor(params processorParams) *processor {
 		taskCheckInterval: params.taskCheckInterval,
 		retryDelayFunc:    params.retryDelayFunc,
 		isFailureFunc:     params.isFailureFunc,
+		waitOnCancel:      slices.Clone(params.waitOnCancel),
 		syncRequestCh:     params.syncCh,
 		cancelations:      params.cancelations,
 		errLogLimiter:     rate.NewLimiter(rate.Every(3*time.Second), 1),
@@ -193,7 +199,14 @@ func (p *processor) exec() {
 			}()
 
 			ctx, cancel := asynqcontext.New(p.baseCtxFn(), msg, deadline)
-			p.cancelations.Add(msg.ID, cancel)
+			waitOnCancel := slices.Contains(p.waitOnCancel, msg.Type)
+			cancelTask := cancel
+			if waitOnCancel {
+				var cancelWithCause context.CancelCauseFunc
+				ctx, cancelWithCause = context.WithCancelCause(ctx)
+				cancelTask = func() { cancelWithCause(errCanceledByInspector) }
+			}
+			p.cancelations.Add(msg.ID, cancelTask)
 			defer func() {
 				cancel()
 				p.cancelations.Delete(msg.ID)
@@ -224,25 +237,37 @@ func (p *processor) exec() {
 				resCh <- p.perform(ctx, task)
 			}()
 
-			select {
-			case <-p.abort:
-				// time is up, push the message back to queue and quit this worker goroutine.
-				p.logger.Warnf("Quitting worker. task id=%s", msg.ID)
-				p.requeue(lease, msg)
-				return
-			case <-lease.Done():
-				cancel()
-				p.handleFailedMessage(ctx, lease, msg, ErrLeaseExpired)
-				return
-			case <-ctx.Done():
-				p.handleFailedMessage(ctx, lease, msg, ctx.Err())
-				return
-			case resErr := <-resCh:
-				if resErr != nil {
-					p.handleFailedMessage(ctx, lease, msg, resErr)
-					return
+			done := ctx.Done()
+			for {
+				select {
+				case <-p.abort:
+					if waitOnCancel {
+						// If the Inspector canceled first, leave the task active for lease recovery.
+						cancel()
+						if errors.Is(context.Cause(ctx), errCanceledByInspector) {
+							return
+						}
+					}
+					p.logger.Warnf("Quitting worker. task id=%s", msg.ID)
+					p.requeue(lease, msg)
+				case <-lease.Done():
+					cancel()
+					p.handleFailedMessage(ctx, lease, msg, ErrLeaseExpired)
+				case <-done:
+					if waitOnCancel && errors.Is(context.Cause(ctx), errCanceledByInspector) {
+						// Wait for the handler's result while still watching the lease and shutdown.
+						done = nil
+						continue
+					}
+					p.handleFailedMessage(ctx, lease, msg, ctx.Err())
+				case resErr := <-resCh:
+					if resErr != nil {
+						p.handleFailedMessage(ctx, lease, msg, resErr)
+					} else {
+						p.handleSucceededMessage(lease, msg)
+					}
 				}
-				p.handleSucceededMessage(lease, msg)
+				return
 			}
 		}()
 	}
