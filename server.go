@@ -108,6 +108,15 @@ type Config struct {
 	// If this is defined, then it MUST return a non-nil context
 	BaseContext func() context.Context
 
+	// WaitForHandlerOnCancel lists the exact task types for which the server
+	// waits for the handler's result after Inspector.CancelProcessing cancels
+	// the task. By default, the server processes cancellation immediately.
+	//
+	// While the lease is valid, the task stays active and occupies a worker
+	// slot even if its deadline passes during the wait. If shutdown times out,
+	// the server leaves the task for lease recovery.
+	WaitForHandlerOnCancel []string
+
 	// TaskCheckInterval specifies the interval between checks for new tasks to process when all queues are empty.
 	//
 	// If unset, zero or a negative value, the interval is set to 1 second.
@@ -589,6 +598,7 @@ func NewServerFromRedisClient(c redis.UniversalClient, cfg Config) *Server {
 		retryDelayFunc:    delayFunc,
 		taskCheckInterval: taskCheckInterval,
 		baseCtxFn:         baseCtxFn,
+		waitOnCancel:      cfg.WaitForHandlerOnCancel,
 		isFailureFunc:     isFailureFunc,
 		syncCh:            syncCh,
 		cancelations:      cancels,
@@ -763,7 +773,8 @@ func (srv *Server) start() error {
 // Shutdown gracefully shuts down the server.
 // It gracefully closes all active workers. The server will wait for
 // active workers to finish processing tasks for duration specified in Config.ShutdownTimeout.
-// If worker didn't finish processing a task during the timeout, the task will be pushed back to Redis.
+// Unfinished tasks are requeued on timeout, except for canceled tasks still
+// waiting for their handler to return (see Config.WaitForHandlerOnCancel).
 func (srv *Server) Shutdown() {
 	srv.state.mu.Lock()
 	if srv.state.value == srvStateNew || srv.state.value == srvStateClosed {

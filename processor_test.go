@@ -524,6 +524,90 @@ func TestProcessorMarkAsComplete(t *testing.T) {
 	}
 }
 
+func TestProcessorCancelProcessing(t *testing.T) {
+	const waitType = "wait"
+	for _, tc := range []struct {
+		name      string
+		taskType  string
+		result    error
+		shutdown  bool
+		wantState base.TaskState
+	}{
+		{name: "handler returns cancellation", taskType: waitType, result: context.Canceled, wantState: base.TaskStateRetry},
+		{name: "handler finishes successfully", taskType: waitType, wantState: base.TaskStateCompleted},
+		{name: "shutdown while handler is running", taskType: waitType, shutdown: true, wantState: base.TaskStateActive},
+		{name: "other task type", taskType: "other", wantState: base.TaskStateRetry},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := setup(t)
+			t.Cleanup(func() {
+				if err := r.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			broker := rdb.NewRDB(r)
+			msg := h.NewTaskMessage(tc.taskType, nil)
+			msg.Retention = 60
+			h.SeedPendingQueue(t, r, []*base.TaskMessage{msg}, msg.Queue)
+
+			started := make(chan struct{})
+			canceled := make(chan struct{})
+			release := make(chan struct{}, 1)
+			defer close(release)
+			p := newProcessorForTest(t, broker, HandlerFunc(func(ctx context.Context, task *Task) error {
+				close(started)
+				<-ctx.Done()
+				close(canceled)
+				<-release
+				return tc.result
+			}))
+			finished := make(chan *base.TaskMessage, 1)
+			p.waitOnCancel = []string{waitType}
+			p.finished = finished
+			p.exec()
+
+			timeout := time.After(5 * time.Second)
+			select {
+			case <-started:
+			case <-timeout:
+				t.Fatal("handler did not start")
+			}
+			cancel, ok := p.cancelations.Get(msg.ID)
+			if !ok {
+				t.Fatal("no cancel function for active task")
+			}
+			cancel()
+			select {
+			case <-canceled:
+			case <-timeout:
+				t.Fatal("handler context was not canceled")
+			}
+
+			if tc.shutdown {
+				close(p.abort)
+			} else if tc.taskType == waitType {
+				if got := h.GetActiveMessages(t, r, msg.Queue); len(got) != 1 || got[0].ID != msg.ID {
+					t.Errorf("active tasks before handler returned = %v, want task %s", got, msg.ID)
+				}
+				release <- struct{}{}
+			}
+
+			select {
+			case <-finished:
+			case <-timeout:
+				t.Fatal("worker did not exit")
+			}
+			info, err := broker.GetTaskInfo(msg.Queue, msg.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.State != tc.wantState {
+				t.Errorf("task state = %v, want %v", info.State, tc.wantState)
+			}
+		})
+	}
+}
+
 // Test a scenario where the worker server cannot communicate with redis due to a network failure
 // and the lease expires
 func TestProcessorWithExpiredLease(t *testing.T) {
